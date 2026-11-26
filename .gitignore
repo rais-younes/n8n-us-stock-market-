@@ -1,0 +1,10 @@
+# Never commit secrets or personal exports
+.env
+*.env
+*credentials*.json
+*-n8n.json
+*-live.json
+export/
+backups/
+*backup*
+Backup-codes*

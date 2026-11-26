@@ -1,0 +1,499 @@
+{
+  "name": "Weekly report - US stock market",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Weekly report - US stock market\n\n**Before running:**\n1. Node \"Config\": OpenRouter model, number of companies, email addresses.\n2. Nodes \"Relevance filter\" and \"Write with LLM\": an OpenRouter \"Header Auth\" credential (name: Authorization, value: Bearer YOUR_KEY).\n3. Node \"Send email\": SMTP credentials.\n4. Test with \"Run manually\", then activate.\n\nFigures are calculated by code from market data (Yahoo Finance prices, stockanalysis.com market values, Wikipedia S&P 500 list). The AI only writes the texts, in plain English.",
+        "height": 320,
+        "width": 480
+      },
+      "id": "u0",
+      "name": "Instructions",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -120,
+        -170
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                1
+              ],
+              "triggerAtHour": 7,
+              "triggerAtMinute": 30
+            }
+          ]
+        }
+      },
+      "id": "u1",
+      "name": "Every Monday 7:30",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        240
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "u2",
+      "name": "Run manually",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// ================= EDIT HERE =================\nconst config = {\n  model: 'nvidia/nemotron-3-ultra-550b-a55b:free',   // OpenRouter model id\n  fallbackModels: ['google/gemma-4-31b-it:free'],    // used if the main model is unavailable\n  topN: 50,                                          // number of largest S&P 500 companies to cover\n  emailFrom: 'reports@example.com',\n  emailTo: 'recipient@example.com'\n};\n// =============================================\n\n// Market week = Monday to Friday of the last completed week.\n// Run on a Monday morning: previous week. Run on a weekend: the week that just ended.\nconst now = new Date();\nconst d0 = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()));\nconst dow = d0.getUTCDay();\nconst back = dow === 0 ? 6 : dow === 6 ? 5 : (dow - 1) + 7;\nconst monday = new Date(d0.getTime() - back * 86400000);\nconst friday = new Date(monday.getTime() + 4 * 86400000);\nconst iso = d => d.toISOString().slice(0, 10);\nconst period = { start: iso(monday), end: iso(friday) };\n// Rolling month: from the day after the same date last month up to Friday\nconst month = { start: iso(new Date(Date.UTC(friday.getUTCFullYear(), friday.getUTCMonth() - 1, friday.getUTCDate() + 1))), end: period.end };\n\nreturn [\n  { json: { source: 'wikipedia', url: 'https://en.wikipedia.org/wiki/List_of_S%26P_500_companies', config, period, month } },\n  { json: { source: 'stockanalysis', url: 'https://stockanalysis.com/list/sp-500-stocks/', config, period, month } },\n  { json: { source: 'nasdaq', url: 'https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=10000&download=true', config, period, month } }\n];\n"
+      },
+      "id": "u3",
+      "name": "Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        330
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (compatible; n8n-weekly-market-report)"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json, text/html, application/xml;q=0.9, */*;q=0.8"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "id": "u4",
+      "name": "Fetch universe",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        480,
+        330
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Builds the list of the N largest S&P 500 companies (one line per company, share classes merged by CIK)\nconst reqs = $('Config').all().map(i => i.json);\nconst { config } = reqs[0];\nconst res = $input.all();\nconst get = src => { const i = reqs.findIndex(r => r.source === src); return (res[i] && res[i].json && res[i].json.data) || ''; };\nconst decode = s => String(s || '').replace(/&amp;/g, '&').replace(/&#39;|&apos;/g, \"'\").replace(/&quot;/g, '\"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&nbsp;/g, ' ');\nconst strip = s => decode(String(s).replace(/<[^>]+>/g, '')).replace(/\\s+/g, ' ').trim();\n\n// 1) S&P 500 constituents (Wikipedia): symbol, name, GICS sector and sub-industry, headquarters, CIK\nconst html = get('wikipedia');\nconst start = html.indexOf('id=\"constituents\"');\nif (start < 0) throw new Error('S&P 500 constituent list not found (Wikipedia page format may have changed).');\nconst table = html.slice(start, html.indexOf('</table>', start));\nconst members = [];\nfor (const row of table.match(/<tr[^>]*>[\\s\\S]*?<\\/tr>/g) || []) {\n  const cells = [...row.matchAll(/<td[^>]*>([\\s\\S]*?)<\\/td>/g)].map(m => strip(m[1]));\n  if (cells.length >= 7 && /^[A-Z.]+$/.test(cells[0])) members.push({ symbol: cells[0], name: cells[1], sector: cells[2], industry: cells[3], hq: cells[4], cik: cells[6] });\n}\nif (members.length < 450) throw new Error(`Only ${members.length} S&P 500 constituents read (expected about 500).`);\n\n// 2) Market capitalisations: stockanalysis.com S&P 500 list (up to date, correct after stock splits).\n//    Fallback: Nasdaq stock screener (can lag one day and be wrong right after a stock split).\nconst capOf = s => { const m = String(s || '').replace(/[$,\\s]/g, '').match(/^([\\d.]+)([TBMK]?)$/i); if (!m) return 0; return parseFloat(m[1]) * ({ T: 1e12, B: 1e9, M: 1e6, K: 1e3 }[m[2].toUpperCase()] || 1); };\nconst caps = new Map();\nlet capSource = 'stockanalysis.com S&P 500 list';\nconst sa = get('stockanalysis');\nconst saTable = (sa.match(/<table[\\s\\S]*?<\\/table>/) || [''])[0];\nconst heads = [...saTable.matchAll(/<th[^>]*>([\\s\\S]*?)<\\/th>/g)].map(m => strip(m[1]).toLowerCase());\nconst iSym = heads.indexOf('symbol'), iCap = heads.findIndex(h => h.includes('market cap')), iW = heads.indexOf('weight');\nif (iSym >= 0 && iCap >= 0) {\n  for (const row of saTable.match(/<tr[^>]*>[\\s\\S]*?<\\/tr>/g) || []) {\n    const c = [...row.matchAll(/<td[^>]*>([\\s\\S]*?)<\\/td>/g)].map(m => strip(m[1]));\n    if (c.length > iCap) caps.set(c[iSym], { cap: capOf(c[iCap]), spWeight: iW >= 0 ? parseFloat(c[iW]) || null : null });\n  }\n}\nif (caps.size < 400) {\n  capSource = 'Nasdaq stock screener (fallback: stockanalysis.com unavailable; values can lag one day)';\n  caps.clear();\n  let rows = [];\n  try { rows = JSON.parse(get('nasdaq')).data.rows || []; } catch (e) { throw new Error('No market value source available (stockanalysis.com and Nasdaq screener both failed).'); }\n  rows.forEach(r => caps.set(r.symbol.replace('/', '.').replace('^', '.'), { cap: parseFloat(r.marketCap) || 0, spWeight: null }));\n}\nconst look = s => caps.get(s) || caps.get(s.replace('.', '-')) || caps.get(s.replace('.', '/'));\nconst withCap = members.map(m => { const r = look(m.symbol); return { ...m, cap: r ? r.cap : 0, spWeight: r ? r.spWeight : null }; }).filter(m => m.cap > 0);\n\n// 3) One line per company (CIK): keep the largest share class, then the N largest\nconst byCik = new Map();\nwithCap.forEach(m => { const k = m.cik || m.symbol; const cur = byCik.get(k); if (!cur || m.cap > cur.cap) byCik.set(k, m); });\nconst top = [...byCik.values()].sort((a, b) => b.cap - a.cap).slice(0, config.topN || 50);\nconst ySym = s => s.replace('.', '-');  // Yahoo uses BRK-B, BF-B...\nconst yUrl = s => `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(s)}?range=1y&interval=1d&events=div`;\n\nconst indices = [['^GSPC', 'S&P 500'], ['^IXIC', 'Nasdaq Composite'], ['^DJI', 'Dow Jones Industrial Average']];\nreturn [\n  ...indices.map(([s, n]) => ({ json: { kind: 'index', symbol: s, name: n, url: yUrl(s) } })),\n  ...top.map((m, k) => ({ json: { kind: 'stock', rank: k + 1, ...m, url: yUrl(ySym(m.symbol)), constituents: members.length, capSource } }))\n];\n"
+      },
+      "id": "u5",
+      "name": "Build ticker list",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        330
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (compatible; n8n-weekly-market-report)"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json, text/html, application/xml;q=0.9, */*;q=0.8"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 5,
+              "batchInterval": 1000
+            }
+          }
+        }
+      },
+      "id": "u6",
+      "name": "Fetch prices",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        330
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "return [['CNBC Markets', 'https://www.cnbc.com/id/20910258/device/rss/rss.html'], ['MarketWatch', 'https://feeds.content.dowjones.io/public/rss/mw_topstories'], ['Nasdaq', 'https://www.nasdaq.com/feed/rssoutbound?category=Stocks'], ['Investing.com', 'https://www.investing.com/rss/news_25.rss']].map(([source, url]) => ({ json: { source, url } }));"
+      },
+      "id": "u7",
+      "name": "News feeds",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        330
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "User-Agent",
+              "value": "Mozilla/5.0 (compatible; n8n-weekly-market-report)"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json, text/html, application/xml;q=0.9, */*;q=0.8"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "responseFormat": "text"
+            }
+          },
+          "timeout": 60000
+        }
+      },
+      "id": "u8",
+      "name": "Fetch news",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        330
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const { period, month, config } = $('Config').first().json;\nconst tickers = $('Build ticker list').all().map(i => i.json);\nconst prices = $('Fetch prices').all();\nconst warnings = [];\nconst r2 = n => Math.round(n * 100) / 100;\nconst r4 = n => Math.round(n * 10000) / 10000;\nconst pctOf = (a, b) => (a != null && b) ? r2((a / b - 1) * 100) : null;\nconst std = arr => { if (arr.length < 2) return 0; const m = arr.reduce((a, b) => a + b, 0) / arr.length; return Math.sqrt(arr.reduce((a, b) => a + (b - m) ** 2, 0) / (arr.length - 1)); };\nconst ytdStart = period.end.slice(0, 4) + '-01-01';\nconst yearAgo = new Date(new Date(period.end + 'T00:00:00Z').getTime() - 365 * 86400000).toISOString().slice(0, 10);\n\n// ---------- 1) Yahoo daily prices ----------\nconst parseChart = raw => {\n  const j = JSON.parse(raw); const r = j && j.chart && j.chart.result && j.chart.result[0];\n  if (!r || !r.timestamp) return null;\n  const off = (r.meta && r.meta.gmtoffset) || 0, q = r.indicators.quote[0];\n  const days = r.timestamp.map((t, i) => ({ date: new Date((t + off) * 1000).toISOString().slice(0, 10), close: q.close[i], volume: q.volume[i] || 0 }))\n    .filter(d => d.close != null && d.date <= period.end);\n  const divs = Object.values((r.events && r.events.dividends) || {}).map(d => ({ date: new Date(d.date * 1000).toISOString().slice(0, 10), amount: d.amount }));\n  return { meta: r.meta || {}, days, divs };\n};\nconst onOrBefore = (days, date) => { for (let i = days.length - 1; i >= 0; i--) if (days[i].date <= date) return days[i]; return null; };\nconst before = (days, date) => { for (let i = days.length - 1; i >= 0; i--) if (days[i].date < date) return days[i]; return null; };\nconst between = (days, a, b) => days.filter(d => d.date >= a && d.date <= b);\nconst dailyPct = (days, a, b) => { const out = []; days.forEach((d, i) => { if (i && d.date >= a && d.date <= b) out.push({ date: d.date, pct: r2((d.close / days[i - 1].close - 1) * 100) }); }); return out; };\n\nconst series = tickers.map((t, i) => {\n  let s = null;\n  try { s = parseChart((prices[i] && prices[i].json && prices[i].json.data) || ''); } catch (e) { s = null; }\n  if (!s || s.days.length < 30) { warnings.push(`Prices unavailable for ${t.symbol} (${t.name}).`); return null; }\n  return { t, s };\n}).filter(Boolean);\n\n// Market calendar = trading days of the S&P 500\nconst spx = series.find(x => x.t.symbol === '^GSPC');\nif (!spx) warnings.push('S&P 500 index prices unavailable: the trading calendar is taken from the first stock.');\nconst cal = (spx || series.find(x => x.t.kind === 'stock') || { s: { days: [] } }).s.days;\nconst weekDates = between(cal, period.start, period.end).map(d => d.date);\nconst monthDates = between(cal, month.start, month.end).map(d => d.date);\nif (weekDates.length < 5) {\n  const missing = [];\n  for (let k = 0; k < 5; k++) { const d = new Date(new Date(period.start + 'T00:00:00Z').getTime() + k * 86400000).toISOString().slice(0, 10); if (!weekDates.includes(d)) missing.push(d); }\n  warnings.push(`Market closed or no data on: ${missing.join(', ')} (US market holiday or missing data).`);\n}\n\nconst perf = days => {\n  const last = onOrBefore(days, period.end);\n  return {\n    price: last ? last.close : null, lastDate: last ? last.date : null,\n    week: pctOf(last && last.close, (before(days, period.start) || {}).close),\n    month: pctOf(last && last.close, (before(days, month.start) || {}).close),\n    ytd: pctOf(last && last.close, (before(days, ytdStart) || {}).close)\n  };\n};\n\n// ---------- 1 bis) Five weeks: S (report week), S-1, S-2, S-3, S-4 ----------\nconst addDays = (iso, n) => new Date(new Date(iso + 'T00:00:00Z').getTime() + n * 86400000).toISOString().slice(0, 10);\nconst weeks = [4, 3, 2, 1, 0].map(k => ({ label: k ? `S-${k}` : 'S', start: addDays(period.start, -7 * k), end: addDays(period.end, -7 * k) }));\nweeks.forEach(w => { w.days = between(cal, w.start, w.end).map(d => d.date); });\nconst weekStats = days => weeks.map(w => {\n  const last = onOrBefore(days, w.end), prev = before(days, w.start);\n  const inWeek = between(days, w.start, w.end);\n  return { label: w.label, change: (last && prev && last.date >= w.start) ? pctOf(last.close, prev.close) : null, dollarVolume: Math.round(inWeek.reduce((a, d) => a + d.close * (d.volume || 0), 0)) };\n});\nconst fiveWeeks = days => { const last = onOrBefore(days, weeks[4].end), prev = before(days, weeks[0].start); return (last && prev) ? pctOf(last.close, prev.close) : null; };\n\n// ---------- 2) Indices ----------\nconst indices = series.filter(x => x.t.kind === 'index').map(({ t, s }) => ({\n  symbol: t.symbol, name: t.name, ...perf(s.days), value: (onOrBefore(s.days, period.end) || {}).close,\n  levels: monthDates.map(d => { const x = s.days.find(y => y.date === d); return x ? r2(x.close) : null; }),\n  weeks: weekStats(s.days), fiveWeeks: fiveWeeks(s.days),\n  daily: dailyPct(s.days, period.start, period.end).map(d => ({ ...d, value: s.days.find(x => x.date === d.date).close }))\n}));\n\n// ---------- 3) Companies ----------\nlet companies = series.filter(x => x.t.kind === 'stock').map(({ t, s }) => {\n  const p = perf(s.days);\n  const wk = between(s.days, period.start, period.end), mo = between(s.days, month.start, month.end);\n  const mPct = dailyPct(s.days, month.start, month.end);\n  const best = mPct.reduce((a, d) => (!a || d.pct > a.pct) ? d : a, null), worst = mPct.reduce((a, d) => (!a || d.pct < a.pct) ? d : a, null);\n  const closes52 = s.days.filter(d => d.date > yearAgo).map(d => d.close);\n  const high = s.meta.fiftyTwoWeekHigh || Math.max(...closes52), low = s.meta.fiftyTwoWeekLow || Math.min(...closes52);\n  const ttm = s.divs.filter(d => d.date > yearAgo && d.date <= period.end).reduce((a, d) => a + d.amount, 0);\n  return {\n    rank: t.rank, symbol: t.symbol, name: t.name, spWeight: t.spWeight, sector: t.sector, industry: t.industry, hq: t.hq, cik: t.cik,\n    price: p.price, week: p.week, month: p.month, ytd: p.ytd, cap: t.cap,\n    weekDollarVolume: Math.round(wk.reduce((a, d) => a + d.close * d.volume, 0)),\n    monthDollarVolume: Math.round(mo.reduce((a, d) => a + d.close * d.volume, 0)),\n    avgDollarVolume: mo.length ? Math.round(mo.reduce((a, d) => a + d.close * d.volume, 0) / mo.length) : 0,\n    volatility: r2(std(mPct.map(d => d.pct))), bestDay: best, worstDay: worst,\n    high52: high, low52: low, fromHigh: pctOf(p.price, high), rangePos: high > low ? r2((p.price - low) / (high - low) * 100) : null,\n    divTTM: ttm > 0 ? r4(ttm) : null, yield: ttm > 0 && p.price ? r2(ttm / p.price * 100) : null, divCount: s.divs.filter(d => d.date > yearAgo).length,\n    closes: monthDates.map(d => { const x = s.days.find(y => y.date === d); return x ? r2(x.close) : null; }),\n    weeks: weekStats(s.days), fiveWeeks: fiveWeeks(s.days)\n  };\n}).filter(c => c.price != null);\nconst expected = tickers.filter(t => t.kind === 'stock').length;\nif (companies.length < expected) warnings.push(`${expected - companies.length} of ${expected} companies could not be analysed.`);\nconst totCap = companies.reduce((a, c) => a + c.cap, 0);\ncompanies.forEach(c => { c.weight = totCap ? r4(c.cap / totCap * 100) : null; });\ncompanies.sort((a, b) => b.cap - a.cap);\n\nconst valid = k => companies.filter(c => c[k] != null);\nconst up = valid('week').filter(c => c.week > 0).sort((a, b) => b.week - a.week).slice(0, 5);\nconst down = valid('week').filter(c => c.week < 0).sort((a, b) => a.week - b.week).slice(0, 5);\nconst traded = [...companies].sort((a, b) => b.weekDollarVolume - a.weekDollarVolume).slice(0, 5);\nconst monthUp = valid('month').sort((a, b) => b.month - a.month).slice(0, 5);\nconst monthDown = valid('month').sort((a, b) => a.month - b.month).slice(0, 5);\nconst breadth = { up: valid('week').filter(c => c.week > 0).length, down: valid('week').filter(c => c.week < 0).length, flat: valid('week').filter(c => c.week === 0).length, total: companies.length };\nconst monthBreadth = { up: valid('month').filter(c => c.month > 0).length, down: valid('month').filter(c => c.month < 0).length, flat: valid('month').filter(c => c.month === 0).length, total: companies.length };\nconst wavg = k => { const v = companies.filter(c => c[k] != null); const cap = v.reduce((a, c) => a + c.cap, 0); return cap ? r2(v.reduce((a, c) => a + c.cap * c[k], 0) / cap) : null; };\nconst market = {\n  totalCap: totCap, capWeek: wavg('week'), capMonth: wavg('month'), capYtd: wavg('ytd'),\n  weekDollarVolume: companies.reduce((a, c) => a + c.weekDollarVolume, 0), monthDollarVolume: companies.reduce((a, c) => a + c.monthDollarVolume, 0),\n  weekDates, monthDates, sessions: weekDates.length, monthSessions: monthDates.length, constituents: (tickers.find(t => t.constituents) || {}).constituents,\n  capSource: (tickers.find(t => t.capSource) || {}).capSource || 'unknown'\n};\nmarket.weeks = weeks.map((w, j) => {\n  const v = companies.filter(c => c.weeks[j].change != null), cap = v.reduce((a, c) => a + c.cap, 0);\n  return {\n    label: w.label, start: w.start, end: w.end, days: w.days.length,\n    capChange: cap ? r2(v.reduce((a, c) => a + c.cap * c.weeks[j].change, 0) / cap) : null,\n    up: v.filter(c => c.weeks[j].change > 0).length, down: v.filter(c => c.weeks[j].change < 0).length,\n    dollarVolume: companies.reduce((a, c) => a + c.weeks[j].dollarVolume, 0)\n  };\n});\nif (/fallback/i.test(market.capSource)) warnings.push('Market values come from the fallback source (Nasdaq screener): they can lag one day or be wrong right after a stock split.');\n\n// ---------- 4) Sectors (cap-weighted) ----------\nconst secMap = new Map();\ncompanies.forEach(c => { const s = secMap.get(c.sector) || { sector: c.sector, list: [] }; s.list.push(c); secMap.set(c.sector, s); });\nconst sectors = [...secMap.values()].map(s => {\n  const cap = s.list.reduce((a, c) => a + c.cap, 0);\n  const w = k => { const v = s.list.filter(c => c[k] != null); const cp = v.reduce((a, c) => a + c.cap, 0); return cp ? r2(v.reduce((a, c) => a + c.cap * c[k], 0) / cp) : null; };\n  const byM = s.list.filter(c => c.month != null).sort((a, b) => b.month - a.month);\n  return {\n    sector: s.sector, n: s.list.length, cap, weight: totCap ? r2(cap / totCap * 100) : null, week: w('week'), month: w('month'), ytd: w('ytd'),\n    weekDollarVolume: s.list.reduce((a, c) => a + c.weekDollarVolume, 0), monthDollarVolume: s.list.reduce((a, c) => a + c.monthDollarVolume, 0),\n    best: byM[0] ? { name: byM[0].name, month: byM[0].month } : null, worst: byM.length ? { name: byM[byM.length - 1].name, month: byM[byM.length - 1].month } : null\n  };\n}).sort((a, b) => b.cap - a.cap);\n\nconst cardSyms = [];\n[...up.slice(0, 3), ...down.slice(0, 3), ...traded.slice(0, 3)].forEach(c => { if (!cardSyms.includes(c.symbol)) cardSyms.push(c.symbol); });\nconst cards = cardSyms.map(s => companies.find(c => c.symbol === s));\n\n// ---------- 5) News (RSS) ----------\nconst feeds = $('News feeds').all().map(i => i.json);\nconst decode = s => String(s || '').replace(/<!\\[CDATA\\[|\\]\\]>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '\"').replace(/&#0?39;|&apos;|&#8217;/g, \"'\").replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&');\nconst strip = s => decode(decode(s)).replace(/<[^>]+>/g, ' ').replace(/\\s+/g, ' ').trim();\nconst tag = (x, t) => { const m = x.match(new RegExp('<' + t + '(?:\\\\s[^>]*)?>([\\\\s\\\\S]*?)</' + t + '>', 'i')); return m ? strip(m[1]) : ''; };\nconst newsEnd = new Date(new Date(period.end + 'T00:00:00Z').getTime() + 2 * 86400000).toISOString().slice(0, 10);\nconst cand = new Map();\n$input.all().forEach((it, i) => {\n  const raw = (it.json && it.json.data) || '';\n  const items = raw.match(/<item[\\s>][\\s\\S]*?<\\/item>/gi) || [];\n  if (!items.length) { warnings.push(`News feed \"${feeds[i].source}\" empty or unavailable.`); return; }\n  for (const x of items) {\n    const d = new Date(tag(x, 'pubDate'));\n    if (isNaN(d)) continue;\n    const date = d.toISOString().slice(0, 10), url = tag(x, 'link');\n    if (date < period.start || date > newsEnd || !url || cand.has(url)) continue;\n    cand.set(url, { titre: tag(x, 'title'), source: feeds[i].source, date, url, resume: tag(x, 'description').slice(0, 220) });\n  }\n});\nconst newsCand = [...cand.values()].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 40);\nconst filterSystem = 'You are a strict news classifier. Answer only with a JSON array of integers, with no explanation and no other text.';\nconst filterPrompt = [\n  'Here are financial news articles published this week.',\n  'Keep only those whose main subject is the US stock market: S&P 500, Nasdaq or Dow Jones moves, large US listed companies (shares, results, outlook, deals), Federal Reserve decisions as they affect stocks, IPOs.',\n  'Articles:',\n  newsCand.map((n, k) => `[${k + 1}] ${n.titre} — ${n.source} (${n.date})${n.resume ? ': ' + n.resume.slice(0, 160) : ''}`).join('\\n') || '(none)',\n  'Answer ONLY with a JSON array of the relevant article numbers, for example [1,4,7]. Answer [] if none is relevant. Be strict: drop personal finance, crypto-only, lifestyle and non-US topics.'\n].join('\\n');\n\nreturn [{ json: { period, month, indices, companies, sectors, market, breadth, monthBreadth, up, down, traded, monthUp, monthDown, cards, newsCand, warnings, filterSystem, filterPrompt } }];\n"
+      },
+      "id": "u9",
+      "name": "Analyze market",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        330
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ models: [$('Config').first().json.config.model, ...($('Config').first().json.config.fallbackModels || [])], temperature: 0, max_tokens: 10000, reasoning: { effort: 'low' }, messages: [ { role: 'system', content: $json.filterSystem }, { role: 'user', content: $json.filterPrompt } ] }) }}",
+        "options": {
+          "timeout": 600000
+        }
+      },
+      "id": "u10",
+      "name": "Relevance filter",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1920,
+        330
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 6000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const D = $('Analyze market').first().json;\nconst res = $input.all()[0] && $input.all()[0].json;\nconst warnings = [...D.warnings];\n\n// ---------- Relevance filter result ----------\nconst raw = ((res && res.choices && res.choices[0] && res.choices[0].message && res.choices[0].message.content) || '').replace(/<think>[\\s\\S]*?<\\/think>/gi, '');\nconst found = [...raw.matchAll(/\\[[\\s\\d,]*\\]/g)];\nlet keep = null;\nif (found.length) { try { keep = [...new Set(JSON.parse(found[found.length - 1][0]).filter(n => Number.isInteger(n) && n >= 1 && n <= D.newsCand.length))]; } catch (e) { keep = null; } }\nlet news = D.newsCand;\nconst filterFallback = keep === null;\nif (filterFallback) warnings.push('News relevance filter unavailable: all articles found were kept.');\nelse news = keep.map(n => D.newsCand[n - 1]);\nnews = news.slice(0, 12);\n\n// ---------- Formatting ----------\nconst MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];\nconst DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];\nconst enDate = iso => { const [y, m, d] = iso.split('-').map(Number); return `${MONTHS[m - 1]} ${d}, ${y}`; };\nconst dayDate = iso => { const [y, m, d] = iso.split('-').map(Number); return `${DAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]}, ${MONTHS[m - 1]} ${d}`; };\nconst en = (n, d = 2) => Number(n).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });\nconst pc = n => n == null ? 'n/a' : (n > 0 ? '+' : '') + en(n, 2) + '%';\nconst usd = n => n >= 1e12 ? '$' + en(n / 1e12, 2) + ' trillion' : n >= 1e9 ? '$' + en(n / 1e9, 2) + ' billion' : '$' + en(n / 1e6, 2) + ' million';\n\nconst periodTxt = `${enDate(D.period.start)} to ${enDate(D.period.end)}`;\nconst sessTxt = D.market.weekDates.length ? `Trading days covered (${D.market.weekDates.length}): ${D.market.weekDates.map(dayDate).join('; ')}.` : 'No trading day available.';\nconst idxTxt = D.indices.map(i => `- ${i.name}: ${en(i.value)} points; this week ${pc(i.week)}; over 1 month ${pc(i.month)}; since January 1 ${pc(i.ytd)}`).join('\\n') || '(indices unavailable)';\nconst dailyTxt = (D.indices.find(i => i.symbol === '^GSPC') || { daily: [] }).daily.map(d => `- ${dayDate(d.date)}: S&P 500 at ${en(d.value)} points (${pc(d.pct)})`).join('\\n') || '(none)';\nconst mktTxt = [\n  `The ${D.companies.length} largest S&P 500 companies are worth ${usd(D.market.totalCap)} in total.`,\n  `Their average move this week, weighted by size: ${pc(D.market.capWeek)}; over 1 month: ${pc(D.market.capMonth)}.`,\n  `Shares traded in these companies this week: ${usd(D.market.weekDollarVolume)}.`,\n  `Among these ${D.breadth.total} companies this week: ${D.breadth.up} rose, ${D.breadth.down} fell, ${D.breadth.flat} were unchanged.`\n].join('\\n');\nconst line = c => `- ${c.name} (${c.symbol}, ${c.sector}): price $${en(c.price)}; this week ${pc(c.week)}; value traded this week ${usd(c.weekDollarVolume)}`;\nconst upTxt = D.up.map(line).join('\\n') || '(none)', downTxt = D.down.map(line).join('\\n') || '(none)', tradedTxt = D.traded.map(line).join('\\n') || '(none)';\nconst cardTxt = D.cards.map(c => [\n  `- ${c.name} (${c.symbol}) — sector: ${c.sector} (${c.industry}); price $${en(c.price)}`,\n  `this week ${pc(c.week)}; over 1 month ${pc(c.month)}; since January 1 ${pc(c.ytd)}`,\n  `market value ${usd(c.cap)}, i.e. ${en(c.weight)}% of the ${D.companies.length} companies`,\n  `52-week high $${en(c.high52)}; 52-week low $${en(c.low52)}; gap to the 52-week high ${pc(c.fromHigh)}`,\n  c.divTTM != null ? `dividends paid over the last 12 months: $${en(c.divTTM)} per share, i.e. ${en(c.yield)}% of the current price` : 'no dividend paid over the last 12 months'\n].join('; ')).join('\\n') || '(none)';\nconst sectorTxt = D.sectors.map(s => `- ${s.sector} (${s.n} compan${s.n > 1 ? 'ies' : 'y'}): ${en(s.weight)}% of the group; this week ${pc(s.week)}; over 1 month ${pc(s.month)}`).join('\\n') || '(none)';\nconst newsTxt = news.map((n, k) => `[A${k + 1}] ${n.titre} — ${n.source} (${enDate(n.date)})${n.resume ? ': ' + n.resume : ''}`).join('\\n') || '(no relevant article)';\n\nconst system = [\n  \"You write a weekly report on the US stock market for a reader who is NOT a finance specialist.\",\n  \"Write in plain, simple English with short sentences (20 words maximum). Explain any technical term in a few words the first time (for example: \\\"the S&P 500 is an index that tracks 500 large US companies\\\").\",\n  \"Strict rules:\",\n  \"1) Use ONLY the data and articles provided.\",\n  \"2) Copy numbers exactly as provided (same format). Do not round, compute or invent numbers.\",\n  \"3) Do not invent facts, causes or forecasts. Give a cause only if a provided article states it explicitly.\",\n  \"4) Give NO investment advice: never tell the reader to buy, sell or hold anything, and never give a price target.\",\n  \"5) Use references [A1], [A2]... ONLY for information taken from an article, at the end of the sentence. Prices, moves and volumes come from market data: put NO reference after them.\",\n  \"6) Each sentence relies on ONE source only. Never mix numbers or dates from two articles in the same sentence.\",\n  \"7) Answer with the final text only, no introduction and no reasoning, using bullet points starting with \\\"- \\\" when asked.\"\n].join('\\n');\n\nconst defs = 'Definitions you may use: the S&P 500 is an index of about 500 large US companies; the Nasdaq Composite is an index of the companies listed on the Nasdaq exchange, with many technology companies; the Dow Jones Industrial Average is an index of 30 large, well-known US companies.';\nconst common = `Period: ${periodTxt}.\\n${sessTxt}\\n${defs}`;\nconst prompts = [\n  ['essentials', `${common}\\nIndices:\\n${idxTxt}\\nMarket:\\n${mktTxt}\\nArticles:\\n${newsTxt}\\n\\nWrite \"The week in brief\": one introductory sentence, then 4 to 5 very simple bullet points: how the S&P 500, Nasdaq and Dow Jones moved, how the largest companies did overall, how many rose or fell, and one notable fact if a provided article mentions one.`],\n  ['indices', `${common}\\nIndices:\\n${idxTxt}\\nDay by day:\\n${dailyTxt}\\n\\nExplain the three indices in 5 to 7 sentences: what the S&P 500, the Nasdaq Composite and the Dow Jones are, how each moved this week, over 1 month and since January 1, and what a positive or negative yearly change means. Finish with ONE sentence saying which index fell the most this week and which indices are up or down since January 1, using only the numbers provided. Do not write any other comparison.`],\n  ['movers', `${common}\\nBiggest gains this week:\\n${upTxt}\\nBiggest drops this week:\\n${downTxt}\\nMost traded (by value):\\n${tradedTxt}\\nArticles:\\n${newsTxt}\\n\\nPresent in plain words the companies that rose most, fell most and were traded most: one short introductory sentence per group, then ONE bullet per company, with any comment INSIDE the same bullet.`],\n  ['companies', `${common}\\nCompany profiles:\\n${cardTxt}\\nSectors (averages weighted by company size):\\n${sectorTxt}\\n\\nWrite the text of the section \"Companies under the microscope\" WITHOUT repeating its title. First ONE single bullet per company listed (never two bullets for the same company), in at most 2 simple sentences: its sector, how its price moved this week, over 1 month and since January 1, its size, and where its price stands compared with its 52-week high and low. Mention dividends only if provided. Do not describe what the company does beyond its sector and industry. Then 2 to 3 sentences on sectors: which rose and fell most this week and over 1 month.`],\n  ['news', `${common}\\nArticles:\\n${newsTxt}\\n\\nSummarise the week's market news in 4 to 7 simple bullet points. One bullet = one fact with ONE reference. Do not repeat index levels already given in the tables. Focus on events: company results, deals, Federal Reserve, IPOs.`],\n  ['watch', `${common}\\nIndices:\\n${idxTxt}\\nBiggest gains:\\n${upTxt}\\nBiggest drops:\\n${downTxt}\\nArticles:\\n${newsTxt}\\n\\nWrite the section \"What to watch (information, not advice)\": 4 to 6 factual bullet points. Each bullet describes a FACT or a point of attention: companies whose price moved strongly (with the value traded), events announced or under way in the provided articles. Never say what to do: no buy, sell or hold recommendation. Do not add bullets about general risks: they are added automatically.`]\n];\n\nconst shared = { news, filter: { candidates: D.newsCand.length, kept: news.length, fallback: filterFallback }, warnings };\nreturn prompts.map(([key, prompt]) => ({ json: { key, system, prompt, shared } }));\n"
+      },
+      "id": "u11",
+      "name": "Prepare writing",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2160,
+        330
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ models: [$('Config').first().json.config.model, ...($('Config').first().json.config.fallbackModels || [])], temperature: 0.2, max_tokens: 16000, reasoning: { effort: 'low' }, messages: [ { role: 'system', content: $json.system }, { role: 'user', content: $json.prompt } ] }) }}",
+        "options": {
+          "timeout": 900000
+        }
+      },
+      "id": "u12",
+      "name": "Write with LLM",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2400,
+        330
+      ],
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 6000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "const D = $('Analyze market').first().json;\nconst items = $('Prepare writing').all().map(i => i.json);\nconst llm = $input.all();\nconst { config } = $('Config').first().json;\nconst S = items[0].shared;\n\nconst esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];\nconst DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];\nconst enDate = iso => { const [y, m, d] = iso.split('-').map(Number); return `${MONTHS[m - 1]} ${d}, ${y}`; };\nconst dayDate = iso => { const [y, m, d] = iso.split('-').map(Number); return `${DAYS[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]}, ${MONTHS[m - 1]} ${d}`; };\nconst en = (n, d = 2) => Number(n).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });\nconst pc = n => n == null ? '-' : (n > 0 ? '+' : '') + en(n, 2) + '%';\nconst colorPc = n => n == null ? '-' : `<span style=\"color:${n > 0 ? '#1a7f37' : n < 0 ? '#c0392b' : '#444'}\">${pc(n)}</span>`;\nconst usd = n => n >= 1e12 ? '$' + en(n / 1e12, 2) + '&nbsp;trillion' : n >= 1e9 ? '$' + en(n / 1e9, 2) + '&nbsp;billion' : '$' + en(n / 1e6, 2) + '&nbsp;million';\n\nconst md = txt => {\n  let h = '', inList = false;\n  for (let l of esc(txt).split('\\n')) {\n    l = l.trim().replace(/\\*\\*(.+?)\\*\\*/g, '<b>$1</b>');\n    if (/^[-*•]\\s+/.test(l)) { if (!inList) { h += '<ul>'; inList = true; } h += '<li>' + l.replace(/^[-*•]\\s+/, '') + '</li>'; continue; }\n    if (inList) { h += '</ul>'; inList = false; }\n    if (l) h += '<p>' + l.replace(/^#+\\s*/, '') + '</p>';\n  }\n  return h + (inList ? '</ul>' : '');\n};\n\n// ---------- Safeguards on model texts ----------\nconst directive = /\\b(?:you\\s+should|we\\s+recommend|i\\s+recommend|consider\\s+(?:buying|selling))\\b|\\b(?:buy|sell)\\s+(?:now|the\\s+stock|shares\\s+of|this\\s+stock)\\b|\\bprice\\s+target\\b|\\bstrong\\s+buy\\b|\\bentry\\s+point\\b/i;\nconst norm = s => String(s).replace(/(\\d),(?=\\d{3}(?!\\d))/g, '$1');\nconst numsOf = s => (norm(s).match(/\\d+(?:\\.\\d+)?/g) || []);\nconst text = {}, flagged = [], blocked = [], models = new Set();\nitems.forEach((it, i) => {\n  const r = llm[i] && llm[i].json;\n  if (r && r.model) models.add(r.model);\n  let t = ((r && r.choices && r.choices[0] && r.choices[0].message && r.choices[0].message.content) || '').replace(/<think>[\\s\\S]*?<\\/think>/gi, '').trim();\n  if (t && directive.test(t)) { blocked.push(it.key); t = ''; }\n  else if (t) {\n    const src = new Set(numsOf(it.prompt).map(Number));\n    const bad = [...new Set(numsOf(t.replace(/\\[A\\d+\\]/g, '')))].filter(n => (n.length >= 2 || n.includes('.')) && !src.has(Number(n)));\n    if (bad.length) flagged.push(`${it.key}: ${bad.join(', ')}`);\n  }\n  text[it.key] = t;\n});\nconst fallbackWatch = () => [...D.up.slice(0, 3), ...D.down.slice(0, 3)].map(c => `- ${c.name}: ${pc(c.week)} this week, ${usd(c.weekDollarVolume).replace(/&nbsp;/g, ' ')} traded.`).join('\\n');\nconst risks = [\n  'Reminder: share prices can go down as well as up, and you can lose part or all of the money invested.',\n  'Reminder: a strong recent rise does not mean the price will keep rising, and a strong fall does not announce a rebound.',\n  'Reminder: a few very large companies weigh heavily on the indices; when they move, the whole market seems to move.'\n].map(x => '- ' + x).join('\\n');\nconst body = k => md((text[k] || (k === 'watch' ? fallbackWatch() : 'Text not available this week: please see the tables below.')) + (k === 'watch' ? '\\n' + risks : ''));\n\n// ---------- Tables ----------\nconst th = (...c) => '<tr>' + c.map(x => `<th>${x}</th>`).join('') + '</tr>';\nconst td = (...c) => '<tr>' + c.map(x => `<td>${x}</td>`).join('') + '</tr>';\nconst tblIdx = `<table>${th('Index', 'Level (points)', 'This week', 'Over 1 month', 'Since January 1')}${D.indices.map(i => td(esc(i.name), en(i.value), colorPc(i.week), colorPc(i.month), colorPc(i.ytd))).join('')}</table>`;\nconst spx = D.indices.find(i => i.symbol === '^GSPC');\nconst tblDaily = spx ? `<table>${th('Trading day', 'S&amp;P 500 (points)', 'Daily change')}${spx.daily.map(d => td(esc(dayDate(d.date)), en(d.value), colorPc(d.pct))).join('')}</table>` : '';\nconst tblStocks = rows => rows.length ? `<table>${th('Company', 'Sector', 'Price', 'This week', 'Value traded this week')}${rows.map(c => td(`${esc(c.name)} (${esc(c.symbol)})`, esc(c.sector), '$' + en(c.price), colorPc(c.week), usd(c.weekDollarVolume))).join('')}</table>` : '<p><i>None.</i></p>';\nconst card = c => `<table style=\"margin-bottom:10px\">\n<tr><th colspan=\"4\">${esc(c.name)} (${esc(c.symbol)}) <span style=\"font-weight:normal\">— ${esc(c.sector)} — ${esc(c.industry)}</span></th></tr>\n<tr><td><b>Price</b></td><td>$${en(c.price)}</td><td><b>Market value</b></td><td>${usd(c.cap)} (${en(c.weight)}% of the ${D.companies.length})</td></tr>\n<tr><td><b>This week</b></td><td>${colorPc(c.week)}</td><td><b>Over 1 month / since Jan. 1</b></td><td>${colorPc(c.month)} / ${colorPc(c.ytd)}</td></tr>\n<tr><td><b>Value traded this week</b></td><td>${usd(c.weekDollarVolume)}</td><td><b>Average per trading day (1 month)</b></td><td>${usd(c.avgDollarVolume)}</td></tr>\n<tr><td><b>52-week high / low</b></td><td>$${en(c.high52)} / $${en(c.low52)}</td><td><b>Gap to the 52-week high</b></td><td>${colorPc(c.fromHigh)}</td></tr>\n<tr><td><b>Dividends (last 12 months)</b></td><td>${c.divTTM != null ? '$' + en(c.divTTM) + ' per share' : 'none'}</td><td><b>Dividend yield</b></td><td>${c.yield != null ? en(c.yield) + '%' : '-'}</td></tr>\n</table>`;\nconst tblSect = `<table>${th('Sector', 'Companies', 'Market value', 'Share of the group', 'This week', 'Over 1 month')}${D.sectors.map(s => td(esc(s.sector), s.n, usd(s.cap), en(s.weight) + '%', colorPc(s.week), colorPc(s.month))).join('')}</table>`;\nconst srcNews = S.news.length ? '<h3>Articles cited</h3><ul style=\"list-style:none;padding-left:0\">' + S.news.map((n, k) => `<li>[A${k + 1}] ${esc(n.titre)} — ${esc(n.source)}, ${esc(enDate(n.date))} — <a href=\"${esc(n.url)}\">link</a></li>`).join('') + '</ul>' : '';\n\nconst glossary = [\n  ['Stock market', 'a market where people buy and sell shares of companies.'],\n  ['Share (stock)', 'a small piece of ownership in a company.'],\n  ['Index', 'a number (in points) that sums up the rise or fall of a group of companies.'],\n  ['S&P 500', 'an index of about 500 large US companies, weighted by their size. It is the main gauge of the US market.'],\n  ['Nasdaq Composite', 'an index of the companies listed on the Nasdaq exchange, with many technology companies.'],\n  ['Dow Jones', 'an index of 30 well-known large US companies, weighted by their share price.'],\n  ['Change', 'the percentage rise (+) or fall (-) of a price or an index.'],\n  ['Market value (market capitalization)', 'the total value of a company on the stock market: number of shares × share price.'],\n  ['Share of the group', 'the weight of a company or sector in the total market value of the companies covered.'],\n  ['Value traded', 'the amount of money (in US dollars) exchanged in a company\\'s shares over a period.'],\n  ['52-week high / low', 'the highest and lowest prices over the last 12 months.'],\n  ['Dividend / dividend yield', 'a share of profits paid to shareholders; the yield is the dividends of the last 12 months divided by the current price. Past dividends do not guarantee future ones.'],\n  ['Volatility', 'how much a price usually moves from one day to the next. The higher it is, the bumpier the ride.'],\n  ['Sector', 'the business area of a company (technology, health care, banks...), here using the official GICS classification.']\n].map(([t, d]) => `<li><b>${esc(t)}</b>: ${esc(d)}</li>`).join('');\n\nconst title = `Weekly report – US stock market (${enDate(D.period.start)} to ${enDate(D.period.end)})`;\nconst qc = `<h2>How this report is made (quality control)</h2><ul>\n<li>Prices, moves and volumes are <b>calculated by a program</b> from daily market data (Yahoo Finance, unofficial interface), not by artificial intelligence. Trading days covered: ${esc(D.market.weekDates.join(', '))}.</li>\n<li>Companies covered: the ${D.companies.length} largest members of the S&amp;P 500 (list of ${D.market.constituents || 'about 500'} members from Wikipedia), ranked by market value (source: ${esc(D.market.capSource)}). Share classes of the same company are merged. Sectors follow the official GICS classification.</li>\n<li>Weekly change = last close of the week versus the last close of the previous week. 1-month change uses a rolling month (${esc(enDate(D.month.start))} to ${esc(enDate(D.month.end))}).</li>\n<li>Texts are written by the AI model <b>${esc([...models].join(', ') || config.model)}</b> from these data only. A human review is recommended.</li>\n<li>News relevance filter (AI): ${S.filter.kept} articles kept out of ${S.filter.candidates} found.</li>\n${flagged.length ? '<li><b>Numbers written by the AI that are not in the data (to be checked):</b> ' + esc(flagged.join(' | ')) + '</li>' : '<li>No number written by the AI falls outside the data provided.</li>'}\n${blocked.length ? '<li>Texts with advice-like wording were removed from: ' + esc(blocked.join(', ')) + '.</li>' : ''}\n${S.warnings.map(w => `<li>Warning: ${esc(w)}</li>`).join('')}\n</ul>`;\nconst disclaimer = `<h2>Important notice</h2><p>This document is provided <b>for information only</b>. It is produced automatically from public sources. It is <b>not investment advice, nor a recommendation to buy, sell or hold any security</b>, nor an offer of any kind. Past performance does not predict future results. Investing in shares involves a risk of losing capital. Before any decision, talk to a licensed adviser who knows your personal situation.</p>`;\n\nconst html = `<html lang=\"en\" xmlns:o=\"urn:schemas-microsoft-com:office:office\" xmlns:w=\"urn:schemas-microsoft-com:office:word\" xmlns=\"http://www.w3.org/TR/REC-html40\">\n<head><meta charset=\"utf-8\"><title>${esc(title)}</title>\n<!--[if gte mso 9]><xml><w:WordDocument><w:View>Print</w:View></w:WordDocument></xml><![endif]-->\n<style>\nbody{font-family:Calibri,Arial,sans-serif;font-size:11pt}\nh1{color:#1f3864;font-size:20pt}h2{color:#1f3864;font-size:15pt;border-bottom:1px solid #1f3864}h3{font-size:12pt;color:#444}\ntable{border-collapse:collapse;width:100%;font-size:10pt}th,td{border:1px solid #999;padding:4px 6px;text-align:left}th{background:#d9e2f3}\n.box{background:#f2f6fc;border-left:4px solid #1f3864;padding:6px 12px}\n</style></head><body>\n<h1>${esc(title)}</h1>\n<p><i>A plain-English summary of the week on Wall Street, for readers who are not finance specialists.</i></p>\n<h2>1. The week in brief</h2><div class=\"box\">${body('essentials')}</div>\n<h2>2. The market indices, explained simply</h2>${body('indices')}${tblIdx}<h3>Day by day (S&amp;P 500)</h3>${tblDaily}\n<h2>3. The biggest movers</h2>${body('movers')}\n<h3>Biggest gains this week</h3>${tblStocks(D.up)}<h3>Biggest drops this week</h3>${tblStocks(D.down)}<h3>Most traded (by value)</h3>${tblStocks(D.traded)}\n<h2>4. Companies under the microscope</h2>${body('companies')}<h3>Company profiles</h3>${D.cards.map(card).join('')}\n<h3>Sectors (this week and rolling month ${esc(enDate(D.month.start))} to ${esc(enDate(D.month.end))})</h3>${tblSect}\n<p><i>Sector changes are averages weighted by company size. The attached Excel file details all ${D.companies.length} companies over one month.</i></p>\n<h2>5. Market news</h2>${body('news')}${srcNews}\n<h2>6. What to watch (information, not advice)</h2>${body('watch')}\n<p><i>This section is for information only: it is not investment advice. The points listed are facts or points of attention, never an instruction to buy or sell.</i></p>\n<h2>7. Short glossary</h2><ul>${glossary}</ul>\n${qc}${disclaimer}\n</body></html>`;\n\nconst fileName = `us-stock-market-report-${D.period.end}.doc`;\nconst bin = await this.helpers.prepareBinaryData(Buffer.from(html, 'utf8'), fileName, 'application/msword');\nreturn [{ json: { fileName, subject: title, flagged: flagged.length, blocked: blocked.length, warnings: S.warnings.length }, binary: { data: bin } }];\n"
+      },
+      "id": "u13",
+      "name": "Word report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2640,
+        330
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Formatted Excel file (.xlsx), generated without any external library\nconst D = $('Analyze market').first().json;\nconst item = $input.first();\nconst MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];\nconst shortDate = iso => { const [y, m, d] = iso.split('-').map(Number); return `${MONTHS[m - 1]} ${d}, ${y}`; };\nconst ddmm = iso => `${iso.slice(5, 7)}/${iso.slice(8, 10)}`;\nconst pct = n => (n == null ? null : n / 100);\n\n// ---------- Zip (sans compression) ----------\nconst crcTable = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();\nconst crc32 = buf => { let c = 0xFFFFFFFF; for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };\nfunction zip(files) {\n  const parts = [], central = []; let offset = 0;\n  for (const f of files) {\n    const name = Buffer.from(f.name, 'utf8'), data = Buffer.from(f.data, 'utf8'), crc = crc32(data);\n    const lh = Buffer.alloc(30);\n    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(20, 4); lh.writeUInt16LE(0x0800, 6); lh.writeUInt16LE(0, 8);\n    lh.writeUInt16LE(0, 10); lh.writeUInt16LE(0x21, 12); lh.writeUInt32LE(crc, 14); lh.writeUInt32LE(data.length, 18); lh.writeUInt32LE(data.length, 22);\n    lh.writeUInt16LE(name.length, 26); lh.writeUInt16LE(0, 28);\n    parts.push(lh, name, data);\n    const ch = Buffer.alloc(46);\n    ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(20, 4); ch.writeUInt16LE(20, 6); ch.writeUInt16LE(0x0800, 8); ch.writeUInt16LE(0, 10);\n    ch.writeUInt16LE(0, 12); ch.writeUInt16LE(0x21, 14); ch.writeUInt32LE(crc, 16); ch.writeUInt32LE(data.length, 20); ch.writeUInt32LE(data.length, 24);\n    ch.writeUInt16LE(name.length, 28); ch.writeUInt16LE(0, 30); ch.writeUInt16LE(0, 32); ch.writeUInt16LE(0, 34); ch.writeUInt16LE(0, 36);\n    ch.writeUInt32LE(0, 38); ch.writeUInt32LE(offset, 42);\n    central.push(ch, name);\n    offset += 30 + name.length + data.length;\n  }\n  const cd = Buffer.concat(central), end = Buffer.alloc(22);\n  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(0, 4); end.writeUInt16LE(0, 6); end.writeUInt16LE(files.length, 8); end.writeUInt16LE(files.length, 10);\n  end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(offset, 16); end.writeUInt16LE(0, 20);\n  return Buffer.concat([...parts, cd, end]);\n}\n\n// ---------- Styles ----------\n// 0 défaut | 1 en-tête | 2 texte | 3 nombre 2 déc. | 4 entier | 5 % vert | 6 % rouge | 7 % neutre | 8 titre | 9 sous-titre\n// 10 libellé gras | 11 texte long | 12 % simple | 13 section | 14 paragraphe | 15 gras\nconst ST = { head: 1, txt: 2, num: 3, int: 4, pos: 5, neg: 6, pct0: 7, title: 8, sub: 9, label: 10, wrap: 11, pct: 12, section: 13, para: 14, bold: 15 };\nconst styles = `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\n<numFmts count=\"1\"><numFmt numFmtId=\"164\" formatCode=\"+0.00%;-0.00%;0.00%\"/></numFmts>\n<fonts count=\"8\">\n<font><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font>\n<font><b/><sz val=\"11\"/><color rgb=\"FFFFFFFF\"/><name val=\"Calibri\"/><family val=\"2\"/></font>\n<font><b/><sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font>\n<font><sz val=\"11\"/><color rgb=\"FF1A7F37\"/><name val=\"Calibri\"/><family val=\"2\"/></font>\n<font><sz val=\"11\"/><color rgb=\"FFC0392B\"/><name val=\"Calibri\"/><family val=\"2\"/></font>\n<font><b/><sz val=\"16\"/><color rgb=\"FF1F3864\"/><name val=\"Calibri\"/><family val=\"2\"/></font>\n<font><i/><sz val=\"10\"/><color rgb=\"FF666666\"/><name val=\"Calibri\"/><family val=\"2\"/></font>\n<font><b/><sz val=\"12\"/><color rgb=\"FF1F3864\"/><name val=\"Calibri\"/><family val=\"2\"/></font>\n</fonts>\n<fills count=\"4\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill>\n<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF1F3864\"/><bgColor indexed=\"64\"/></patternFill></fill>\n<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF2F6FC\"/><bgColor indexed=\"64\"/></patternFill></fill></fills>\n<borders count=\"2\"><border><left/><right/><top/><bottom/><diagonal/></border>\n<border><left style=\"thin\"><color rgb=\"FFBFBFBF\"/></left><right style=\"thin\"><color rgb=\"FFBFBFBF\"/></right><top style=\"thin\"><color rgb=\"FFBFBFBF\"/></top><bottom style=\"thin\"><color rgb=\"FFBFBFBF\"/></bottom><diagonal/></border></borders>\n<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>\n<cellXfs count=\"16\">\n<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>\n<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf>\n<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\"/>\n<xf numFmtId=\"4\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\"/>\n<xf numFmtId=\"3\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\"/>\n<xf numFmtId=\"164\" fontId=\"3\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyBorder=\"1\"/>\n<xf numFmtId=\"164\" fontId=\"4\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFont=\"1\" applyBorder=\"1\"/>\n<xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\"/>\n<xf numFmtId=\"0\" fontId=\"5\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>\n<xf numFmtId=\"0\" fontId=\"6\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>\n<xf numFmtId=\"0\" fontId=\"2\" fillId=\"3\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf>\n<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf>\n<xf numFmtId=\"10\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\"/>\n<xf numFmtId=\"0\" fontId=\"7\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>\n<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyAlignment=\"1\"><alignment vertical=\"top\" wrapText=\"1\"/></xf>\n<xf numFmtId=\"0\" fontId=\"2\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>\n</cellXfs>\n<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>\n</styleSheet>`;\n\n// ---------- Cellules et feuilles ----------\nconst xml = s => String(s).replace(/[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;');\nconst colL = n => { let s = ''; n++; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };\nconst T = (v, s = ST.txt) => ({ v: v == null ? null : String(v), s, t: 's' });\nconst N = (v, s = ST.num) => ({ v: (v == null || isNaN(v)) ? null : Number(v), s, t: 'n' });\nconst PS = v => N(pct(v), v == null ? ST.pct0 : v > 0 ? ST.pos : v < 0 ? ST.neg : ST.pct0);   // % signé coloré\nconst PP = v => N(pct(v), ST.pct);                                                              // % simple\nfunction sheetXml({ rows, widths = [], freeze = null, filter = null, merges = [], heights = {} }) {\n  const cols = widths.length ? '<cols>' + widths.map((w, i) => `<col min=\"${i + 1}\" max=\"${i + 1}\" width=\"${w}\" customWidth=\"1\"/>`).join('') + '</cols>' : '';\n  let pane = '';\n  if (freeze) {\n    const [r, c] = freeze, tl = colL(c) + (r + 1);\n    pane = `<pane${c ? ` xSplit=\"${c}\"` : ''}${r ? ` ySplit=\"${r}\"` : ''} topLeftCell=\"${tl}\" activePane=\"${r && c ? 'bottomRight' : r ? 'bottomLeft' : 'topRight'}\" state=\"frozen\"/>`;\n  }\n  const data = rows.map((row, ri) => {\n    const r = ri + 1;\n    const cells = (row || []).map((c, ci) => {\n      if (!c) return '';\n      const ref = colL(ci) + r;\n      if (c.v == null) return `<c r=\"${ref}\" s=\"${c.s}\"/>`;\n      if (c.t === 'n') return `<c r=\"${ref}\" s=\"${c.s}\"><v>${c.v}</v></c>`;\n      return `<c r=\"${ref}\" s=\"${c.s}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">${xml(c.v)}</t></is></c>`;\n    }).join('');\n    const h = heights[r] ? ` ht=\"${heights[r]}\" customHeight=\"1\"` : '';\n    return `<row r=\"${r}\"${h}>${cells}</row>`;\n  }).join('');\n  return `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\n<sheetViews><sheetView workbookViewId=\"0\">${pane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight=\"15\"/>${cols}\n<sheetData>${data}</sheetData>${filter ? `<autoFilter ref=\"${filter}\"/>` : ''}${merges.length ? `<mergeCells count=\"${merges.length}\">${merges.map(m => `<mergeCell ref=\"${m}\"/>`).join('')}</mergeCells>` : ''}\n<pageMargins left=\"0.5\" right=\"0.5\" top=\"0.6\" bottom=\"0.6\" header=\"0.3\" footer=\"0.3\"/></worksheet>`;\n}\n\nconst C = D.companies || [];\nconst weekTxt = `${shortDate(D.period.start)} to ${shortDate(D.period.end)}`;\nconst monthTxt = `${shortDate(D.month.start)} to ${shortDate(D.month.end)} (${D.market.monthSessions} trading days)`;\nconst today = new Date().toISOString().slice(0, 10);\n\n// ---------- Companies ----------\nconst compHead = ['Rank', 'Company', 'Symbol', 'Sector (GICS)', 'Industry', 'Headquarters', 'Price ($)', 'Change this week', 'Change 1 month', 'Change since Jan. 1',\n  'Market value ($)', 'Share of the group', 'Weight in the S&P 500', 'Value traded this week ($)', 'Value traded 1 month ($)', 'Average value traded per day ($)', 'Daily volatility',\n  'Best day (1 month)', 'Worst day (1 month)', '52-week high ($)', '52-week low ($)', 'Gap to 52-week high', 'Position in 52-week range',\n  'Dividends last 12 months ($)', 'Dividend yield', 'SEC CIK'];\nconst compRows = [compHead.map(h => T(h, ST.head))].concat(C.map((c, k) => [\n  N(k + 1, ST.int), T(c.name, ST.label), T(c.symbol), T(c.sector), T(c.industry), T(c.hq), N(c.price), PS(c.week), PS(c.month), PS(c.ytd),\n  N(c.cap, ST.int), PP(c.weight), PP(c.spWeight), N(c.weekDollarVolume, ST.int), N(c.monthDollarVolume, ST.int), N(c.avgDollarVolume, ST.int), PP(c.volatility),\n  PS(c.bestDay ? c.bestDay.pct : null), PS(c.worstDay ? c.worstDay.pct : null), N(c.high52), N(c.low52), PS(c.fromHigh), PP(c.rangePos),\n  c.divTTM != null ? N(c.divTTM) : T('none'), PP(c.yield), T(c.cik)\n]));\nconst lastCol = colL(compHead.length - 1);\n\n// ---------- Sectors ----------\nconst fmtPc = v => v == null ? '' : `${v > 0 ? '+' : ''}${v.toFixed(2)}%`;\nconst S = D.sectors || [];\nconst secHead = ['Sector (GICS)', 'Companies', 'Market value ($)', 'Share of the group', 'Change this week (weighted)', 'Change 1 month (weighted)', 'Change since Jan. 1 (weighted)',\n  'Value traded this week ($)', 'Value traded 1 month ($)', 'Best company (1 month)', 'Weakest company (1 month)'];\nconst secRows = [secHead.map(h => T(h, ST.head))].concat(S.map(s => [\n  T(s.sector, ST.label), N(s.n, ST.int), N(s.cap, ST.int), PP(s.weight), PS(s.week), PS(s.month), PS(s.ytd), N(s.weekDollarVolume, ST.int), N(s.monthDollarVolume, ST.int),\n  T(s.best ? `${s.best.name} (${fmtPc(s.best.month)})` : ''), T(s.worst ? `${s.worst.name} (${fmtPc(s.worst.month)})` : '')\n]));\nsecRows.push([T('Total', ST.label), N(S.reduce((a, s) => a + s.n, 0), ST.int), N(S.reduce((a, s) => a + s.cap, 0), ST.int), PP(100), PS(D.market.capWeek), PS(D.market.capMonth), PS(D.market.capYtd),\n  N(S.reduce((a, s) => a + s.weekDollarVolume, 0), ST.int), N(S.reduce((a, s) => a + s.monthDollarVolume, 0), ST.int), T(''), T('')]);\n\n// ---------- Weekly trend: S-4 ... S ----------\nconst W = D.market.weeks || [];\nconst wLabel = w => `${w.label} (${ddmm(w.start)}–${ddmm(w.end)})`;\nconst wkHead = ['Company / index', 'Symbol', 'Sector', ...W.map(w => `Change ${wLabel(w)}`), 'Change over the 5 weeks', ...W.map(w => `Value traded ${wLabel(w)} ($)`)];\nconst wkRows = [wkHead.map(h => T(h, ST.head))];\n(D.indices || []).forEach(i => wkRows.push([T(i.name, ST.label), T(i.symbol), T('Index'), ...(i.weeks || []).map(x => PS(x.change)), PS(i.fiveWeeks), ...W.map(() => T(''))]));\nC.forEach(c => wkRows.push([T(c.name, ST.label), T(c.symbol), T(c.sector), ...(c.weeks || []).map(x => PS(x.change)), PS(c.fiveWeeks), ...(c.weeks || []).map(x => N(x.dollarVolume, ST.int))]));\nconst wkLast = colL(wkHead.length - 1);\n\n// ---------- Daily closes ----------\nconst dates = D.market.monthDates || [];\nconst dailyRows = [[T('Company / index', ST.head), ...dates.map(d => T(ddmm(d), ST.head))]];\n(D.indices || []).forEach(i => dailyRows.push([T(`${i.name} (points)`, ST.label), ...(i.levels || []).map(v => N(v))]));\nC.forEach(c => dailyRows.push([T(`${c.name} (${c.symbol})`, ST.label), ...c.closes.map(v => N(v))]));\n\n// ---------- Summary ----------\nconst syn = [];\nconst blank = () => syn.push([]);\nsyn.push([T('US stock market – summary', ST.title)]);\nsyn.push([T(`Week ${weekTxt} · rolling month ${monthTxt}`, ST.sub)]);\nblank();\nsyn.push([T('Market indices', ST.section)]);\nsyn.push(['Index', 'Level (points)', 'This week', 'Over 1 month', 'Since Jan. 1'].map(h => T(h, ST.head)));\n(D.indices || []).forEach(i => syn.push([T(i.name, ST.label), N(i.value), PS(i.week), PS(i.month), PS(i.ytd)]));\nblank();\nsyn.push([T(`The ${C.length} largest S&P 500 companies`, ST.section)]);\nconst kpi = (l, v, s = ST.int) => syn.push([T(l, ST.label), v == null ? T('n/a') : s === 'ps' ? PS(v) : N(v, s)]);\nkpi('Total market value ($)', D.market.totalCap);\nkpi('Size-weighted change this week', D.market.capWeek, 'ps');\nkpi('Size-weighted change over 1 month', D.market.capMonth, 'ps');\nkpi('Size-weighted change since Jan. 1', D.market.capYtd, 'ps');\nkpi('Value traded this week ($)', D.market.weekDollarVolume);\nkpi('Value traded over 1 month ($)', D.market.monthDollarVolume);\nkpi('Companies up this week', D.breadth.up);\nkpi('Companies down this week', D.breadth.down);\nkpi('Companies up over 1 month', D.monthBreadth.up);\nkpi('Companies down over 1 month', D.monthBreadth.down);\nblank();\nconst top = (title, list) => {\n  syn.push([T(title, ST.section)]);\n  syn.push(['Company', 'Sector', 'Price ($)', 'Change 1 month', 'Value traded 1 month ($)', 'Share of the group'].map(h => T(h, ST.head)));\n  list.forEach(c => syn.push([T(`${c.name} (${c.symbol})`, ST.label), T(c.sector), N(c.price), PS(c.month), N(c.monthDollarVolume, ST.int), PP(c.weight)]));\n  blank();\n};\nsyn.push([T('Week by week (S = report week)', ST.section)]);\nsyn.push(['Week', 'Trading days', 'S&P 500', 'Nasdaq Composite', 'Dow Jones', `Size-weighted change of the ${C.length}`, 'Companies up', 'Companies down', 'Value traded ($)'].map(h => T(h, ST.head)));\nconst idxW = sym => ((D.indices || []).find(i => i.symbol === sym) || { weeks: [] }).weeks;\nW.forEach((w, j) => syn.push([T(wLabel(w), ST.label), N(w.days, ST.int), PS((idxW('^GSPC')[j] || {}).change), PS((idxW('^IXIC')[j] || {}).change), PS((idxW('^DJI')[j] || {}).change),\n  PS(w.capChange), N(w.up, ST.int), N(w.down, ST.int), N(w.dollarVolume, ST.int)]));\nblank();\ntop('Biggest gains over 1 month', D.monthUp || []);\ntop('Biggest drops over 1 month', D.monthDown || []);\ntop('Most traded over 1 month (by value)', [...C].sort((a, b) => b.monthDollarVolume - a.monthDollarVolume).slice(0, 5));\ntop('Largest companies', C.slice(0, 5));\nsyn.push([T('For information only: this file is not investment advice.', ST.sub)]);\n\n// ---------- Read me ----------\nconst rd = [];\nrd.push([T('US stock market – data on the largest S&P 500 companies', ST.title)]);\nrd.push([T(`Rolling month ${monthTxt} · week ${weekTxt} · file produced on ${shortDate(today)}`, ST.sub)]);\nrd.push([]);\nrd.push([T('What is this file for?', ST.section)]);\nrd.push([T(`It gathers, for the ${C.length} largest companies of the S&P 500, how their share price moved over the week, the month and since January 1, their size and simple indicators. You can sort and filter every column (arrows in the first row of the \"Companies\" sheet). Rises are in green, falls in red.`, ST.para)]);\nrd.push([]);\nrd.push([T('The sheets', ST.section)]);\n[['Summary', 'the key market figures and the rankings of the month.'], ['Companies', 'one line per company with all indicators, from the largest to the smallest.'],\n ['Weekly trend', 'the change of each company and index for each of the last 5 weeks: S = the report week, S-1 = the week before, ... S-4 = four weeks before; plus the change over the 5 weeks and the value traded each week.'],\n ['Sectors', 'the same indicators grouped by business area (GICS).'], ['Daily closes', 'the closing price of each company and index on each trading day of the month.']]\n  .forEach(([a, b]) => rd.push([T(a, ST.label), T(b, ST.wrap)]));\nrd.push([]);\nrd.push([T('What does each column of the \"Companies\" sheet mean?', ST.section)]);\n[['Price', 'the last closing price of the week, in US dollars.'],\n ['Change this week / 1 month / since Jan. 1', 'how much the price rose (+) or fell (-): last close of the week versus the last close before the period.'],\n ['Market value', 'the total value of the company on the stock market (number of shares × price).'],\n ['Share of the group', 'the weight of the company in the total market value of the companies covered.'],\n ['Weight in the S&P 500', 'the weight of the company in the whole S&P 500 index (about 500 companies), as published with the market values.'],\n ['Value traded', 'the amount of money exchanged in the company\\'s shares (price × number of shares traded).'],\n ['Daily volatility', 'how much the price usually moves from one day to the next (standard deviation over the month). Higher = bumpier.'],\n ['Best / worst day', 'the largest one-day rise and fall over the month.'],\n ['52-week high / low', 'the highest and lowest prices over the last 12 months.'],\n ['Gap to 52-week high', 'how far the current price is below its 52-week high.'],\n ['Position in 52-week range', '0% = the price is at its 52-week low; 100% = at its 52-week high.'],\n ['Dividends / yield', 'dividends paid per share over the last 12 months and what they represent compared with the current price. Past dividends do not guarantee future ones.'],\n ['SEC CIK', 'the company\\'s official identifier at the US Securities and Exchange Commission.']]\n  .forEach(([a, b]) => rd.push([T(a, ST.label), T(b, ST.wrap)]));\nrd.push([]);\nrd.push([T('Sources', ST.section)]);\nrd.push([T('Company list and sectors', ST.label), T(`List of S&P 500 members (Wikipedia, ${D.market.constituents || 'about 500'} members) with their official GICS sector. Share classes of the same company are merged.`, ST.wrap)]);\nrd.push([T('Market values', ST.label), T(`${D.market.capSource} (unofficial), used to rank companies by size and for the market values and index weights.`, ST.wrap)]);\nrd.push([T('Prices, volumes, dividends', ST.label), T('Yahoo Finance daily data (unofficial interface). It may change or be unavailable; missing companies are reported in the Word report.', ST.wrap)]);\nrd.push([T('Calculations', ST.label), T('All figures are calculated by a program from these data, without artificial intelligence.', ST.wrap)]);\nrd.push([]);\nrd.push([T('Important notice', ST.section)]);\nrd.push([T('This file is provided for information only. It is not investment advice, nor a recommendation to buy, sell or hold any security. Past performance does not predict future results and investing in shares involves a risk of losing capital. Before any decision, talk to a licensed adviser.', ST.para)]);\nconst rdMerges = rd.map((r, i) => (r[0] && r[0].s === ST.para) ? `A${i + 1}:B${i + 1}` : null).filter(Boolean);\nconst rdHeights = {}; rd.forEach((r, i) => { if (r[0] && r[0].s === ST.para) rdHeights[i + 1] = 62; });\n\n// ---------- Assembly ----------\nconst sheets = [\n  { name: 'Read me', xml: sheetXml({ rows: rd, widths: [40, 110], merges: rdMerges, heights: rdHeights }) },\n  { name: 'Summary', xml: sheetXml({ rows: syn, widths: [44, 30, 16, 18, 22, 22, 14, 15, 20] }) },\n  { name: 'Companies', xml: sheetXml({ rows: compRows, widths: [7, 34, 9, 24, 34, 26, 12, 12, 12, 13, 20, 11, 12, 18, 18, 18, 11, 12, 12, 13, 13, 12, 13, 14, 11, 13], freeze: [1, 2], filter: `A1:${lastCol}${compRows.length}`, heights: { 1: 48 } }) },\n  { name: 'Weekly trend', xml: sheetXml({ rows: wkRows, widths: [34, 9, 24, ...W.map(() => 15), 15, ...W.map(() => 18)], freeze: [1, 2], filter: `A1:${wkLast}${wkRows.length}`, heights: { 1: 48 } }) },\n  { name: 'Sectors', xml: sheetXml({ rows: secRows, widths: [28, 11, 20, 12, 14, 14, 14, 20, 20, 36, 36], freeze: [1, 1], filter: `A1:K${secRows.length - 1}`, heights: { 1: 48 } }) },\n  { name: 'Daily closes', xml: sheetXml({ rows: dailyRows, widths: [40, ...dates.map(() => 11)], freeze: [1, 1] }) }\n];\n\nconst files = [\n  { name: '[Content_Types].xml', data: `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/>\n<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\n<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\n${sheets.map((s, i) => `<Override PartName=\"/xl/worksheets/sheet${i + 1}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>`).join('')}</Types>` },\n  { name: '_rels/.rels', data: `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>` },\n  { name: 'xl/workbook.xml', data: `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><bookViews><workbookView activeTab=\"0\"/></bookViews><sheets>\n${sheets.map((s, i) => `<sheet name=\"${xml(s.name)}\" sheetId=\"${i + 1}\" r:id=\"rId${i + 1}\"/>`).join('')}</sheets></workbook>` },\n  { name: 'xl/_rels/workbook.xml.rels', data: `<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">${sheets.map((s, i) => `<Relationship Id=\"rId${i + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet${i + 1}.xml\"/>`).join('')}<Relationship Id=\"rId${sheets.length + 1}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>` },\n  { name: 'xl/styles.xml', data: styles },\n  ...sheets.map((s, i) => ({ name: `xl/worksheets/sheet${i + 1}.xml`, data: s.xml }))\n];\nconst xlsx = zip(files);\nconst excelName = `us-stock-market-data-${D.period.end}.xlsx`;\nconst bin = await this.helpers.prepareBinaryData(xlsx, excelName, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');\nreturn [{ json: { ...item.json, excelFile: excelName, companies: C.length }, binary: { ...(item.binary || {}), excel: bin } }];\n"
+      },
+      "id": "u14",
+      "name": "Excel file",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2880,
+        330
+      ]
+    },
+    {
+      "parameters": {
+        "fromEmail": "={{ $('Config').first().json.config.emailFrom }}",
+        "toEmail": "={{ $('Config').first().json.config.emailTo }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "Hello,\n\nPlease find attached:\n- the weekly report on the US stock market (indices, biggest movers, companies under the microscope, sectors, news and what to watch), written in plain English;\n- an Excel file with indicators for the largest S&P 500 companies over a rolling month (Summary, Companies, Sectors, Daily closes, and a Read me sheet explaining each column).\n\nFigures are calculated from market data by a program. Texts are generated automatically: a human review is recommended. This document is for information only and is not investment advice.\n\nBest regards",
+        "options": {
+          "attachments": "data,excel"
+        }
+      },
+      "id": "u15",
+      "name": "Send email",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        3120,
+        330
+      ]
+    }
+  ],
+  "connections": {
+    "Every Monday 7:30": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config": {
+      "main": [
+        [
+          {
+            "node": "Fetch universe",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch universe": {
+      "main": [
+        [
+          {
+            "node": "Build ticker list",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build ticker list": {
+      "main": [
+        [
+          {
+            "node": "Fetch prices",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch prices": {
+      "main": [
+        [
+          {
+            "node": "News feeds",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "News feeds": {
+      "main": [
+        [
+          {
+            "node": "Fetch news",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch news": {
+      "main": [
+        [
+          {
+            "node": "Analyze market",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Analyze market": {
+      "main": [
+        [
+          {
+            "node": "Relevance filter",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Relevance filter": {
+      "main": [
+        [
+          {
+            "node": "Prepare writing",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare writing": {
+      "main": [
+        [
+          {
+            "node": "Write with LLM",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write with LLM": {
+      "main": [
+        [
+          {
+            "node": "Word report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Word report": {
+      "main": [
+        [
+          {
+            "node": "Excel file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Excel file": {
+      "main": [
+        [
+          {
+            "node": "Send email",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run manually": {
+      "main": [
+        [
+          {
+            "node": "Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
